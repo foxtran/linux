@@ -131,6 +131,20 @@ get_mips_pte_flags(bool read, bool write, u32 cache_policy)
 	return flags;
 }
 
+static void
+pvr_vm_mips_sync(struct pvr_device *pvr_dev, s32 start_pfn, s32 end_pfn)
+{
+	struct pvr_fw_mips_data *mips_data = pvr_dev->fw_dev.processor_data.mips_data;
+	struct device *dev = from_pvr_device(pvr_dev)->dev;
+	const u32 entries_per_page = PAGE_SIZE / sizeof(*mips_data->pt);
+	u32 start_page = start_pfn / entries_per_page;
+	u32 end_page = end_pfn / entries_per_page;
+
+	for (u32 page_nr = start_page; page_nr <= end_page; page_nr++)
+		dma_sync_single_for_device(dev, mips_data->pt_dma_addr[page_nr],
+					   PAGE_SIZE, DMA_TO_DEVICE);
+}
+
 /**
  * pvr_vm_mips_map() - Map a FW object into MIPS address space
  * @pvr_dev: Target PowerVR device.
@@ -196,6 +210,7 @@ pvr_vm_mips_map(struct pvr_device *pvr_dev, struct pvr_fw_object *fw_obj)
 		WRITE_ONCE(mips_data->pt[pfn], pte);
 	}
 
+	pvr_vm_mips_sync(pvr_dev, start_pfn, end_pfn);
 	pvr_mmu_flush_request_all(pvr_dev);
 
 	return 0;
@@ -204,6 +219,7 @@ err_unmap_pages:
 	while (--pfn >= start_pfn)
 		WRITE_ONCE(mips_data->pt[pfn], 0);
 
+	pvr_vm_mips_sync(pvr_dev, start_pfn, end_pfn);
 	pvr_mmu_flush_request_all(pvr_dev);
 	WARN_ON(pvr_mmu_flush_exec(pvr_dev, true));
 
@@ -231,6 +247,8 @@ pvr_vm_mips_unmap(struct pvr_device *pvr_dev, struct pvr_fw_object *fw_obj)
 
 	for (u32 pfn = start_pfn; pfn < end_pfn; pfn++)
 		WRITE_ONCE(mips_data->pt[pfn], 0);
+
+	pvr_vm_mips_sync(pvr_dev, start_pfn, end_pfn - 1);
 
 	if (pvr_dev->lost)
 		return;
