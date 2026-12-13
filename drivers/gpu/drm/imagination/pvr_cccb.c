@@ -50,6 +50,7 @@ pvr_cccb_init(struct pvr_device *pvr_dev, struct pvr_cccb *pvr_cccb,
 	int err;
 
 	pvr_cccb->size = size;
+	pvr_cccb->pvr_dev = pvr_dev;
 	pvr_cccb->write_offset = 0;
 	pvr_cccb->wrap_mask = size - 1;
 
@@ -74,6 +75,11 @@ pvr_cccb_init(struct pvr_device *pvr_dev, struct pvr_cccb *pvr_cccb,
 
 	pvr_fw_object_get_fw_addr(pvr_cccb->ctrl_obj, &pvr_cccb->ctrl_fw_addr);
 	pvr_fw_object_get_fw_addr(pvr_cccb->cccb_obj, &pvr_cccb->cccb_fw_addr);
+
+	if (pvr_fw_needs_shared_mem_sync(pvr_dev)) {
+		pvr_fw_object_sync_for_device(pvr_cccb->ctrl_obj);
+		pvr_fw_object_sync_for_device(pvr_cccb->cccb_obj);
+	}
 
 	return 0;
 
@@ -110,8 +116,13 @@ bool pvr_cccb_cmdseq_fits(struct pvr_cccb *pvr_cccb, size_t size)
 	struct rogue_fwif_cccb_ctl *ctrl = pvr_cccb->ctrl;
 	u32 read_offset, remaining;
 	bool fits = false;
+	bool needs_sync = pvr_fw_needs_shared_mem_sync(pvr_cccb->pvr_dev);
 
+	if (needs_sync)
+		pvr_fw_object_sync_for_cpu(pvr_cccb->ctrl_obj);
 	read_offset = READ_ONCE(ctrl->read_offset);
+	if (needs_sync)
+		pvr_fw_object_sync_for_device(pvr_cccb->ctrl_obj);
 	remaining = pvr_cccb->size - pvr_cccb->write_offset;
 
 	/* Always ensure we have enough room for a padding command at the end of the CCCB.
@@ -158,6 +169,7 @@ pvr_cccb_write_command_with_header(struct pvr_cccb *pvr_cccb, u32 cmd_type, u32 
 	struct rogue_fwif_cccb_ctl *ctrl = pvr_cccb->ctrl;
 	u32 remaining = pvr_cccb->size - pvr_cccb->write_offset;
 	u32 required_size, cccb_space, read_offset;
+	bool needs_sync = pvr_fw_needs_shared_mem_sync(pvr_cccb->pvr_dev);
 
 	/*
 	 * Always ensure we have enough room for a padding command at the end of
@@ -173,10 +185,19 @@ pvr_cccb_write_command_with_header(struct pvr_cccb *pvr_cccb, u32 cmd_type, u32 
 		required_size = sz_with_hdr;
 	}
 
+	if (needs_sync) {
+		pvr_fw_object_sync_for_cpu(pvr_cccb->ctrl_obj);
+		pvr_fw_object_sync_for_cpu(pvr_cccb->cccb_obj);
+	}
 	read_offset = READ_ONCE(ctrl->read_offset);
 	cccb_space = get_ccb_space(pvr_cccb->write_offset, read_offset, pvr_cccb->size);
-	if (WARN_ON(cccb_space < required_size))
+	if (WARN_ON(cccb_space < required_size)) {
+		if (needs_sync) {
+			pvr_fw_object_sync_for_device(pvr_cccb->ctrl_obj);
+			pvr_fw_object_sync_for_device(pvr_cccb->cccb_obj);
+		}
 		return;
+	}
 
 	if (required_size != sz_with_hdr) {
 		/* Add padding command */
@@ -192,6 +213,11 @@ pvr_cccb_write_command_with_header(struct pvr_cccb *pvr_cccb, u32 cmd_type, u32 
 	memcpy(&pvr_cccb->cccb[pvr_cccb->write_offset], &cmd_header, sizeof(cmd_header));
 	memcpy(&pvr_cccb->cccb[pvr_cccb->write_offset + sizeof(cmd_header)], cmd_data, cmd_size);
 	pvr_cccb->write_offset += sz_with_hdr;
+
+	if (needs_sync) {
+		pvr_fw_object_sync_for_device(pvr_cccb->ctrl_obj);
+		pvr_fw_object_sync_for_device(pvr_cccb->cccb_obj);
+	}
 }
 
 static void fill_cmd_kick_data(struct pvr_cccb *cccb, u32 ctx_fw_addr,
@@ -233,6 +259,8 @@ pvr_cccb_send_kccb_kick(struct pvr_device *pvr_dev,
 	fill_cmd_kick_data(pvr_cccb, cctx_fw_addr, hwrt, &cmd_kick.cmd_data.cmd_kick_data);
 
 	/* Make sure the writes to the CCCB are flushed before sending the KICK. */
+	if (pvr_fw_needs_shared_mem_sync(pvr_dev))
+		pvr_fw_object_sync_for_device(pvr_cccb->cccb_obj);
 	wmb();
 
 	pvr_kccb_send_cmd_reserved_powered(pvr_dev, &cmd_kick, NULL);
@@ -260,7 +288,11 @@ pvr_cccb_send_kccb_combined_kick(struct pvr_device *pvr_dev,
 	fill_cmd_kick_data(frag_cccb, frag_ctx_fw_addr, frag_is_pr ? NULL : hwrt,
 			   &cmd_kick.cmd_data.combined_geom_frag_cmd_kick_data.frag_cmd_kick_data);
 
-	/* Make sure the writes to the CCCB are flushed before sending the KICK. */
+	/* Make sure the writes to the CCCBs are flushed before sending the KICK. */
+	if (pvr_fw_needs_shared_mem_sync(pvr_dev)) {
+		pvr_fw_object_sync_for_device(geom_cccb->cccb_obj);
+		pvr_fw_object_sync_for_device(frag_cccb->cccb_obj);
+	}
 	wmb();
 
 	pvr_kccb_send_cmd_reserved_powered(pvr_dev, &cmd_kick, NULL);

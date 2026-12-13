@@ -163,6 +163,10 @@ int pvr_mmu_flush_exec(struct pvr_device *pvr_dev, bool wait)
 	return 0;
 
 err_reset_and_retry:
+	drm_err(from_pvr_device(pvr_dev),
+		"MMU flush failed before reset: err=%d wait=%d cache_flags=0x%x\n",
+		err, wait, cmd_mmu_cache_data->cache_flags);
+
 	/*
 	 * Flush command failure is most likely the result of a firmware lockup. Hard
 	 * reset the GPU and retry.

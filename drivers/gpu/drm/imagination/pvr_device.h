@@ -266,6 +266,9 @@ struct pvr_device {
 		u32 kccb_stall_count;
 	} watchdog;
 
+	/** @lost_work: Work item for deferred DRM unplug. */
+	struct work_struct lost_work;
+
 	/**
 	 * @kccb: Circular buffer for communications with firmware.
 	 */

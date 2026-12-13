@@ -29,36 +29,66 @@
 
 #define WATCHDOG_TIME_MS (500)
 
+static void
+pvr_device_lost_work(struct work_struct *work)
+{
+	struct pvr_device *pvr_dev = container_of(work, struct pvr_device, lost_work);
+
+	drm_dev_unplug(from_pvr_device(pvr_dev));
+}
+
 /**
  * pvr_device_lost() - Mark GPU device as lost
  * @pvr_dev: Target PowerVR device.
  *
- * This will cause the DRM device to be unplugged.
+ * This will schedule the DRM device to be unplugged.
  */
 void
 pvr_device_lost(struct pvr_device *pvr_dev)
 {
 	if (!pvr_dev->lost) {
 		pvr_dev->lost = true;
-		drm_dev_unplug(from_pvr_device(pvr_dev));
+		schedule_work(&pvr_dev->lost_work);
 	}
+}
+
+static u32
+pvr_power_sync_read(struct pvr_fw_device *fw_dev)
+{
+	u32 value;
+
+	pvr_fw_object_sync_for_cpu(fw_dev->mem.power_sync_obj);
+	value = READ_ONCE(*fw_dev->power_sync);
+	pvr_fw_object_sync_for_device(fw_dev->mem.power_sync_obj);
+
+	return value;
 }
 
 static int
 pvr_power_send_command(struct pvr_device *pvr_dev, struct rogue_fwif_kccb_cmd *pow_cmd)
 {
 	struct pvr_fw_device *fw_dev = &pvr_dev->fw_dev;
+	bool needs_sync = pvr_fw_needs_shared_mem_sync(pvr_dev);
 	u32 slot_nr;
 	u32 value;
 	int err;
 
+	if (needs_sync)
+		pvr_fw_object_sync_for_cpu(fw_dev->mem.power_sync_obj);
 	WRITE_ONCE(*fw_dev->power_sync, 0);
+	if (needs_sync) {
+		pvr_fw_object_sync_for_device(fw_dev->mem.power_sync_obj);
+	}
 
 	err = pvr_kccb_send_cmd_powered(pvr_dev, pow_cmd, &slot_nr);
 	if (err)
 		return err;
 
 	/* Wait for FW to acknowledge. */
+	if (needs_sync)
+		return read_poll_timeout(pvr_power_sync_read, value, value != 0, 100,
+					 POWER_SYNC_TIMEOUT_US, false, fw_dev);
+
 	return readl_poll_timeout(pvr_dev->fw_dev.power_sync, value, value != 0, 100,
 				  POWER_SYNC_TIMEOUT_US);
 }
@@ -126,6 +156,9 @@ pvr_power_fw_enable(struct pvr_device *pvr_dev, bool rpm_resume)
 	if (rpm_resume)
 		enable_irq(pvr_dev->irq);
 
+	if (pvr_fw_needs_shared_mem_sync(pvr_dev))
+		pvr_fw_sync_all_for_device(pvr_dev);
+
 	err = pvr_fw_start(pvr_dev);
 	if (err)
 		goto out;
@@ -152,12 +185,22 @@ out:
 bool
 pvr_power_is_idle(struct pvr_device *pvr_dev)
 {
+	struct pvr_fw_device *fw_dev = &pvr_dev->fw_dev;
+	bool needs_sync = pvr_fw_needs_shared_mem_sync(pvr_dev);
+	enum rogue_fwif_pow_state pow_state;
+	bool kccb_idle;
+
 	/*
 	 * FW power state can be out of date if a KCCB command has been submitted but the FW hasn't
 	 * started processing it yet. So also check the KCCB status.
 	 */
-	enum rogue_fwif_pow_state pow_state = READ_ONCE(pvr_dev->fw_dev.fwif_sysdata->pow_state);
-	bool kccb_idle = pvr_kccb_is_idle(pvr_dev);
+	if (needs_sync)
+		pvr_fw_object_sync_for_cpu(fw_dev->mem.sysdata_obj);
+	pow_state = READ_ONCE(fw_dev->fwif_sysdata->pow_state);
+	if (needs_sync)
+		pvr_fw_object_sync_for_device(fw_dev->mem.sysdata_obj);
+
+	kccb_idle = pvr_kccb_is_idle(pvr_dev);
 
 	return (pow_state == ROGUE_FWIF_POW_IDLE) && kccb_idle;
 }
@@ -165,9 +208,19 @@ pvr_power_is_idle(struct pvr_device *pvr_dev)
 static bool
 pvr_watchdog_kccb_stalled(struct pvr_device *pvr_dev)
 {
+	struct pvr_fw_device *fw_dev = &pvr_dev->fw_dev;
+	bool needs_sync = pvr_fw_needs_shared_mem_sync(pvr_dev);
+	u32 kccb_cmds_executed;
+	bool kccb_is_idle;
+
 	/* Check KCCB commands are progressing. */
-	u32 kccb_cmds_executed = pvr_dev->fw_dev.fwif_osdata->kccb_cmds_executed;
-	bool kccb_is_idle = pvr_kccb_is_idle(pvr_dev);
+	if (needs_sync)
+		pvr_fw_object_sync_for_cpu(fw_dev->mem.osdata_obj);
+	kccb_cmds_executed = READ_ONCE(fw_dev->fwif_osdata->kccb_cmds_executed);
+	if (needs_sync)
+		pvr_fw_object_sync_for_device(fw_dev->mem.osdata_obj);
+
+	kccb_is_idle = pvr_kccb_is_idle(pvr_dev);
 
 	if (pvr_dev->watchdog.old_kccb_cmds_executed == kccb_cmds_executed && !kccb_is_idle) {
 		pvr_dev->watchdog.kccb_stall_count++;
@@ -184,7 +237,7 @@ pvr_watchdog_kccb_stalled(struct pvr_device *pvr_dev)
 		bool has_active_contexts;
 
 		mutex_lock(&pvr_dev->queues.lock);
-		has_active_contexts = list_empty(&pvr_dev->queues.active);
+		has_active_contexts = !list_empty(&pvr_dev->queues.active);
 		mutex_unlock(&pvr_dev->queues.lock);
 
 		if (has_active_contexts) {
@@ -250,6 +303,7 @@ int
 pvr_watchdog_init(struct pvr_device *pvr_dev)
 {
 	INIT_DELAYED_WORK(&pvr_dev->watchdog.work, pvr_watchdog_worker);
+	INIT_WORK(&pvr_dev->lost_work, pvr_device_lost_work);
 
 	return 0;
 }
@@ -607,9 +661,13 @@ pvr_power_reset(struct pvr_device *pvr_dev, bool hard_reset)
 					goto err_device_lost;
 			} else {
 				/* Clear the FW faulted flags. */
+				if (pvr_fw_needs_shared_mem_sync(pvr_dev))
+					pvr_fw_object_sync_for_cpu(pvr_dev->fw_dev.mem.sysdata_obj);
 				pvr_dev->fw_dev.fwif_sysdata->hwr_state_flags &=
 					~(ROGUE_FWIF_HWR_FW_FAULT |
 					  ROGUE_FWIF_HWR_RESTART_REQUESTED);
+				if (pvr_fw_needs_shared_mem_sync(pvr_dev))
+					pvr_fw_object_sync_for_device(pvr_dev->fw_dev.mem.sysdata_obj);
 			}
 
 			pvr_fw_irq_clear(pvr_dev);
@@ -662,6 +720,7 @@ void
 pvr_watchdog_fini(struct pvr_device *pvr_dev)
 {
 	cancel_delayed_work_sync(&pvr_dev->watchdog.work);
+	cancel_work_sync(&pvr_dev->lost_work);
 }
 
 int pvr_power_domains_init(struct pvr_device *pvr_dev)

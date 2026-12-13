@@ -22,6 +22,9 @@ struct pvr_fw_object;
 struct pvr_hwrt_data;
 
 struct pvr_cccb {
+	/** @pvr_dev: Device owning this Client CCB. */
+	struct pvr_device *pvr_dev;
+
 	/** @ctrl_obj: FW object representing CCCB control structure. */
 	struct pvr_fw_object *ctrl_obj;
 

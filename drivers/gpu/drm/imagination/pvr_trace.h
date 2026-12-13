@@ -118,6 +118,6 @@ TRACE_EVENT(pvr_job_done,
 /* This part must be outside protection */
 #undef TRACE_INCLUDE_PATH
 #undef TRACE_INCLUDE_FILE
-#define TRACE_INCLUDE_PATH ../../drivers/gpu/drm/imagination
+#define TRACE_INCLUDE_PATH /home/foxtran/OpenCL/tmp/powervr-module
 #define TRACE_INCLUDE_FILE pvr_trace
 #include <trace/define_trace.h>

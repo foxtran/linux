@@ -186,14 +186,40 @@ void pvr_fwccb_process(struct pvr_device *pvr_dev)
 {
 	struct rogue_fwif_fwccb_cmd *fwccb = pvr_dev->fwccb.ccb;
 	struct rogue_fwif_ccb_ctl *ctrl = pvr_dev->fwccb.ctrl;
-	u32 read_offset;
+	bool needs_sync = pvr_fw_needs_shared_mem_sync(pvr_dev);
 
 	mutex_lock(&pvr_dev->fwccb.lock);
 
-	while ((read_offset = READ_ONCE(ctrl->read_offset)) != READ_ONCE(ctrl->write_offset)) {
-		struct rogue_fwif_fwccb_cmd cmd = fwccb[read_offset];
+	for (;;) {
+		struct rogue_fwif_fwccb_cmd cmd;
+		u32 read_offset;
+		u32 write_offset;
+		u32 wrap_mask;
 
-		WRITE_ONCE(ctrl->read_offset, (read_offset + 1) & READ_ONCE(ctrl->wrap_mask));
+		if (needs_sync) {
+			pvr_fw_object_sync_for_cpu(pvr_dev->fwccb.ctrl_obj);
+			pvr_fw_object_sync_for_cpu(pvr_dev->fwccb.ccb_obj);
+		}
+
+		read_offset = READ_ONCE(ctrl->read_offset);
+		write_offset = READ_ONCE(ctrl->write_offset);
+		wrap_mask = READ_ONCE(ctrl->wrap_mask);
+
+		if (read_offset == write_offset) {
+			if (needs_sync) {
+				pvr_fw_object_sync_for_device(pvr_dev->fwccb.ctrl_obj);
+				pvr_fw_object_sync_for_device(pvr_dev->fwccb.ccb_obj);
+			}
+			break;
+		}
+
+		cmd = fwccb[read_offset];
+		WRITE_ONCE(ctrl->read_offset, (read_offset + 1) & wrap_mask);
+
+		if (needs_sync) {
+			pvr_fw_object_sync_for_device(pvr_dev->fwccb.ctrl_obj);
+			pvr_fw_object_sync_for_device(pvr_dev->fwccb.ccb_obj);
+		}
 
 		/* Drop FWCCB lock while we process command. */
 		mutex_unlock(&pvr_dev->fwccb.lock);
@@ -237,11 +263,21 @@ pvr_kccb_used_slot_count_locked(struct pvr_device *pvr_dev)
 {
 	struct pvr_ccb *pvr_ccb = &pvr_dev->kccb.ccb;
 	struct rogue_fwif_ccb_ctl *ctrl = pvr_ccb->ctrl;
-	u32 wr_offset = READ_ONCE(ctrl->write_offset);
-	u32 rd_offset = READ_ONCE(ctrl->read_offset);
+	bool needs_sync = pvr_fw_needs_shared_mem_sync(pvr_dev);
+	u32 wr_offset;
+	u32 rd_offset;
 	u32 used_count;
 
 	lockdep_assert_held(&pvr_ccb->lock);
+
+	if (needs_sync)
+		pvr_fw_object_sync_for_cpu(pvr_ccb->ctrl_obj);
+
+	wr_offset = READ_ONCE(ctrl->write_offset);
+	rd_offset = READ_ONCE(ctrl->read_offset);
+
+	if (needs_sync)
+		pvr_fw_object_sync_for_device(pvr_ccb->ctrl_obj);
 
 	if (wr_offset >= rd_offset)
 		used_count = wr_offset - rd_offset;
@@ -266,6 +302,7 @@ pvr_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 	struct pvr_ccb *pvr_ccb = &pvr_dev->kccb.ccb;
 	struct rogue_fwif_kccb_cmd *kccb = pvr_ccb->ccb;
 	struct rogue_fwif_ccb_ctl *ctrl = pvr_ccb->ctrl;
+	bool needs_sync = pvr_fw_needs_shared_mem_sync(pvr_dev);
 	u32 old_write_offset;
 	u32 new_write_offset;
 
@@ -273,14 +310,23 @@ pvr_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 
 	mutex_lock(&pvr_ccb->lock);
 
+	if (needs_sync)
+		pvr_fw_object_sync_for_cpu(pvr_ccb->ctrl_obj);
+
 	if (WARN_ON(!pvr_dev->kccb.reserved_count))
-		goto out_unlock;
+		goto out_handback;
 
 	old_write_offset = READ_ONCE(ctrl->write_offset);
 
 	/* We reserved the slot, we should have one available. */
 	if (WARN_ON(!pvr_ccb_slot_available_locked(pvr_ccb, &new_write_offset)))
-		goto out_unlock;
+		goto out_handback;
+
+	if (needs_sync) {
+		pvr_fw_object_sync_for_cpu(pvr_ccb->ccb_obj);
+		if (kccb_slot)
+			pvr_fw_object_sync_for_cpu(pvr_dev->kccb.rtn_obj);
+	}
 
 	memcpy(&kccb[old_write_offset], cmd,
 	       sizeof(struct rogue_fwif_kccb_cmd));
@@ -290,13 +336,28 @@ pvr_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 		WRITE_ONCE(pvr_dev->kccb.rtn[old_write_offset],
 			   ROGUE_FWIF_KCCB_RTN_SLOT_NO_RESPONSE);
 	}
+
+	if (needs_sync) {
+		pvr_fw_object_sync_for_device(pvr_ccb->ccb_obj);
+		if (kccb_slot)
+			pvr_fw_object_sync_for_device(pvr_dev->kccb.rtn_obj);
+	}
+
 	mb(); /* memory barrier */
 	WRITE_ONCE(ctrl->write_offset, new_write_offset);
 	pvr_dev->kccb.reserved_count--;
 
+	if (needs_sync)
+		pvr_fw_object_sync_for_device(pvr_ccb->ctrl_obj);
+
 	/* Kick MTS */
 	pvr_fw_mts_schedule(pvr_dev,
 			    PVR_FWIF_DM_GP & ~ROGUE_CR_MTS_SCHEDULE_DM_CLRMSK);
+	goto out_unlock;
+
+out_handback:
+	if (needs_sync)
+		pvr_fw_object_sync_for_device(pvr_ccb->ctrl_obj);
 
 out_unlock:
 	mutex_unlock(&pvr_ccb->lock);
@@ -424,13 +485,47 @@ int
 pvr_kccb_wait_for_completion(struct pvr_device *pvr_dev, u32 slot_nr,
 			     u32 timeout, u32 *rtn_out)
 {
-	int ret = wait_event_timeout(pvr_dev->kccb.rtn_q, READ_ONCE(pvr_dev->kccb.rtn[slot_nr]) &
-				     ROGUE_FWIF_KCCB_RTN_SLOT_CMD_EXECUTED, timeout);
+	bool needs_sync = pvr_fw_needs_shared_mem_sync(pvr_dev);
+	unsigned long deadline = jiffies + timeout;
+	u32 read_offset;
+	u32 write_offset;
+	u32 rtn;
 
-	if (ret && rtn_out)
-		*rtn_out = READ_ONCE(pvr_dev->kccb.rtn[slot_nr]);
+	for (;;) {
+		if (needs_sync)
+			pvr_fw_object_sync_for_cpu(pvr_dev->kccb.rtn_obj);
 
-	return ret ? 0 : -ETIMEDOUT;
+		rtn = READ_ONCE(pvr_dev->kccb.rtn[slot_nr]);
+
+		if (needs_sync)
+			pvr_fw_object_sync_for_device(pvr_dev->kccb.rtn_obj);
+
+		if (rtn & ROGUE_FWIF_KCCB_RTN_SLOT_CMD_EXECUTED) {
+			if (rtn_out)
+				*rtn_out = rtn;
+			return 0;
+		}
+
+		if (time_after(jiffies, deadline))
+			break;
+
+		usleep_range(100, 1000);
+	}
+
+	mutex_lock(&pvr_dev->kccb.ccb.lock);
+	if (needs_sync)
+		pvr_fw_object_sync_for_cpu(pvr_dev->kccb.ccb.ctrl_obj);
+	read_offset = READ_ONCE(pvr_dev->kccb.ccb.ctrl->read_offset);
+	write_offset = READ_ONCE(pvr_dev->kccb.ccb.ctrl->write_offset);
+	if (needs_sync)
+		pvr_fw_object_sync_for_device(pvr_dev->kccb.ccb.ctrl_obj);
+	mutex_unlock(&pvr_dev->kccb.ccb.lock);
+
+	drm_err(from_pvr_device(pvr_dev),
+		"KCCB completion timeout: slot=%u rtn=0x%08x read_offset=%u write_offset=%u\n",
+		slot_nr, rtn, read_offset, write_offset);
+
+	return -ETIMEDOUT;
 }
 
 /**
@@ -445,11 +540,18 @@ bool
 pvr_kccb_is_idle(struct pvr_device *pvr_dev)
 {
 	struct rogue_fwif_ccb_ctl *ctrl = pvr_dev->kccb.ccb.ctrl;
+	bool needs_sync = pvr_fw_needs_shared_mem_sync(pvr_dev);
 	bool idle;
 
 	mutex_lock(&pvr_dev->kccb.ccb.lock);
 
+	if (needs_sync)
+		pvr_fw_object_sync_for_cpu(pvr_dev->kccb.ccb.ctrl_obj);
+
 	idle = (READ_ONCE(ctrl->write_offset) == READ_ONCE(ctrl->read_offset));
+
+	if (needs_sync)
+		pvr_fw_object_sync_for_device(pvr_dev->kccb.ccb.ctrl_obj);
 
 	mutex_unlock(&pvr_dev->kccb.ccb.lock);
 
