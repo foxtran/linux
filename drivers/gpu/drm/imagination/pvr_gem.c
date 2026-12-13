@@ -189,6 +189,26 @@ pvr_gem_object_from_handle(struct pvr_file *pvr_file, u32 handle)
 	return gem_to_pvr_gem(gem_obj);
 }
 
+void
+pvr_gem_object_sync_for_cpu(struct pvr_gem_object *pvr_obj)
+{
+	struct drm_gem_shmem_object *shmem_obj = shmem_gem_from_pvr_gem(pvr_obj);
+
+	if (shmem_obj->sgt)
+		dma_sync_sgtable_for_cpu(shmem_obj->base.dev->dev, shmem_obj->sgt,
+					 DMA_BIDIRECTIONAL);
+}
+
+void
+pvr_gem_object_sync_for_device(struct pvr_gem_object *pvr_obj)
+{
+	struct drm_gem_shmem_object *shmem_obj = shmem_gem_from_pvr_gem(pvr_obj);
+
+	if (shmem_obj->sgt)
+		dma_sync_sgtable_for_device(shmem_obj->base.dev->dev, shmem_obj->sgt,
+					    DMA_BIDIRECTIONAL);
+}
+
 /**
  * pvr_gem_object_vmap() - Map a PowerVR GEM object into CPU virtual address
  * space.
@@ -359,7 +379,8 @@ pvr_gem_object_create(struct pvr_device *pvr_dev, size_t size, u64 flags)
 	if (size == 0 || !pvr_gem_object_flags_validate(flags))
 		return ERR_PTR(-EINVAL);
 
-	if (device_get_dma_attr(drm_dev->dev) == DEV_DMA_COHERENT)
+	if (device_get_dma_attr(drm_dev->dev) == DEV_DMA_COHERENT ||
+	    pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id) == PVR_PACKED_BVNC(36, 50, 54, 182))
 		flags |= PVR_BO_CPU_CACHED;
 
 	shmem_obj = drm_gem_shmem_create(drm_dev, size);

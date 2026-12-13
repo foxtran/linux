@@ -402,6 +402,11 @@ int pvr_fw_init(struct pvr_device *pvr_dev);
 void pvr_fw_fini(struct pvr_device *pvr_dev);
 
 int pvr_wait_for_fw_boot(struct pvr_device *pvr_dev);
+bool pvr_fw_needs_shared_mem_sync(struct pvr_device *pvr_dev);
+void pvr_fw_object_sync_for_cpu(struct pvr_fw_object *fw_obj);
+void pvr_fw_object_sync_for_device(struct pvr_fw_object *fw_obj);
+void pvr_fw_sync_all_for_cpu(struct pvr_device *pvr_dev);
+void pvr_fw_sync_all_for_device(struct pvr_device *pvr_dev);
 
 int
 pvr_fw_hard_reset(struct pvr_device *pvr_dev);

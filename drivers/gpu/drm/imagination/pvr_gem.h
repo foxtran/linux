@@ -135,6 +135,8 @@ pvr_gem_object_get_pages_sgt(struct pvr_gem_object *pvr_obj)
 
 void *pvr_gem_object_vmap(struct pvr_gem_object *pvr_obj);
 void pvr_gem_object_vunmap(struct pvr_gem_object *pvr_obj);
+void pvr_gem_object_sync_for_cpu(struct pvr_gem_object *pvr_obj);
+void pvr_gem_object_sync_for_device(struct pvr_gem_object *pvr_obj);
 
 int pvr_gem_get_dma_addr(struct pvr_gem_object *pvr_obj, u32 offset,
 			 dma_addr_t *dma_addr_out);

@@ -6,12 +6,14 @@
 #include "pvr_device_info.h"
 #include "pvr_fw.h"
 #include "pvr_fw_info.h"
+#include "pvr_fw_mips.h"
 #include "pvr_fw_startstop.h"
 #include "pvr_fw_trace.h"
 #include "pvr_gem.h"
 #include "pvr_power.h"
 #include "pvr_rogue_fwif_dev_info.h"
 #include "pvr_rogue_heap_config.h"
+#include "pvr_rogue_mips.h"
 #include "pvr_vm.h"
 
 #include <drm/drm_drv.h>
@@ -19,6 +21,7 @@
 #include <drm/drm_mm.h>
 #include <drm/drm_print.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/math.h>
 #include <linux/minmax.h>
@@ -857,6 +860,158 @@ pvr_fw_cleanup(struct pvr_device *pvr_dev)
 	pvr_fw_object_destroy(fw_mem->data_obj);
 }
 
+bool
+pvr_fw_needs_shared_mem_sync(struct pvr_device *pvr_dev)
+{
+	return pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id) == PVR_PACKED_BVNC(36, 50, 54, 182);
+}
+
+/* JH7110 lacks PTE memory types, so shmem WC mappings remain CPU-cached. */
+void
+pvr_fw_object_sync_for_device(struct pvr_fw_object *fw_obj)
+{
+	pvr_gem_object_sync_for_device(fw_obj->gem);
+}
+
+void
+pvr_fw_object_sync_for_cpu(struct pvr_fw_object *fw_obj)
+{
+	pvr_gem_object_sync_for_cpu(fw_obj->gem);
+}
+
+void
+pvr_fw_sync_all_for_device(struct pvr_device *pvr_dev)
+{
+	struct pvr_fw_object *fw_obj;
+
+	mutex_lock(&pvr_dev->fw_dev.fw_objs.lock);
+	list_for_each_entry(fw_obj, &pvr_dev->fw_dev.fw_objs.list, node)
+		pvr_fw_object_sync_for_device(fw_obj);
+	mutex_unlock(&pvr_dev->fw_dev.fw_objs.lock);
+}
+
+void
+pvr_fw_sync_all_for_cpu(struct pvr_device *pvr_dev)
+{
+	struct pvr_fw_object *fw_obj;
+
+	mutex_lock(&pvr_dev->fw_dev.fw_objs.lock);
+	list_for_each_entry(fw_obj, &pvr_dev->fw_dev.fw_objs.list, node)
+		pvr_fw_object_sync_for_cpu(fw_obj);
+	mutex_unlock(&pvr_dev->fw_dev.fw_objs.lock);
+}
+
+static void
+pvr_fw_dump_boot_failure(struct pvr_device *pvr_dev)
+{
+	struct pvr_fw_device *fw_dev = &pvr_dev->fw_dev;
+	s32 stage = FW_BOOT_STAGE_NOT_AVAILABLE;
+
+	if (pvr_fw_needs_shared_mem_sync(pvr_dev)) {
+		if (fw_dev->mem.data_obj)
+			pvr_fw_object_sync_for_cpu(fw_dev->mem.data_obj);
+		pvr_fw_object_sync_for_cpu(fw_dev->mem.sysinit_obj);
+	}
+
+	if (fw_dev->processor_type == PVR_FW_PROCESSOR_TYPE_MIPS && fw_dev->mem.data_obj) {
+		const struct pvr_fw_layout_entry *entry =
+			pvr_fw_find_layout_entry(pvr_dev, MIPS_BOOT_DATA);
+
+		if (entry && entry->alloc_offset + ROGUE_MIPSFW_BOOT_STAGE_OFFSET +
+			     sizeof(stage) <= fw_dev->mem.data_alloc_size) {
+			void *data = pvr_fw_object_vmap(fw_dev->mem.data_obj);
+
+			if (data) {
+				u32 *nmi_shared = data + entry->alloc_offset +
+						  ROGUE_MIPSFW_NMI_SHARED_DATA_BASE;
+				struct rogue_mips_state *mips_state =
+					(void *)(nmi_shared + ROGUE_MIPSFW_NMI_STATE_OFFSET);
+				struct rogue_mipsfw_boot_data *boot_data =
+					data + entry->alloc_offset + ROGUE_MIPSFW_BOOTLDR_CONF_OFFSET;
+
+				stage = READ_ONCE(*(s32 *)(data + entry->alloc_offset +
+							   ROGUE_MIPSFW_BOOT_STAGE_OFFSET));
+				drm_err(from_pvr_device(pvr_dev),
+					"MIPS NMI: sync=%08x error=%08x error_epc=%08x status=%08x cause=%08x bad=%08x epc=%08x sp=%08x debug=%08x depc=%08x instr=%08x unmapped=%08x\n",
+					READ_ONCE(*nmi_shared), mips_state->error_state,
+					mips_state->error_epc, mips_state->status_register,
+					mips_state->cause_register, mips_state->bad_register,
+					mips_state->epc, mips_state->sp, mips_state->debug,
+					mips_state->depc, mips_state->bad_instr,
+					mips_state->unmapped_address);
+				drm_err(from_pvr_device(pvr_dev),
+					"MIPS boot data: stack=%016llx reg_base=%016llx pages=%u log2_page_size=%u PT=%016llx %016llx %016llx %016llx\n",
+					(unsigned long long)boot_data->stack_phys_addr,
+					(unsigned long long)boot_data->reg_base,
+					boot_data->pt_num_pages, boot_data->pt_log2_page_size,
+					(unsigned long long)boot_data->pt_phys_addr[0],
+					(unsigned long long)boot_data->pt_phys_addr[1],
+					(unsigned long long)boot_data->pt_phys_addr[2],
+					(unsigned long long)boot_data->pt_phys_addr[3]);
+				if (stage == FW_BOOT_STAGE_TLB_INIT_FAILURE) {
+					drm_err(from_pvr_device(pvr_dev),
+						"MIPS TLB init failed: pages=%u log2_page_size=%u PT=%016llx %016llx %016llx %016llx\n",
+						boot_data->pt_num_pages,
+						boot_data->pt_log2_page_size,
+						(unsigned long long)boot_data->pt_phys_addr[0],
+						(unsigned long long)boot_data->pt_phys_addr[1],
+						(unsigned long long)boot_data->pt_phys_addr[2],
+						(unsigned long long)boot_data->pt_phys_addr[3]);
+				}
+				pvr_fw_object_vunmap(fw_dev->mem.data_obj);
+				if (pvr_fw_needs_shared_mem_sync(pvr_dev))
+					pvr_fw_object_sync_for_device(fw_dev->mem.data_obj);
+			}
+		}
+
+		struct pvr_fw_mips_data *mips_data = fw_dev->processor_data.mips_data;
+
+		drm_err(from_pvr_device(pvr_dev),
+			"MIPS wrapper config: 0x%08x\n",
+			pvr_cr_read32(pvr_dev, ROGUE_CR_MIPS_WRAPPER_CONFIG));
+		drm_err(from_pvr_device(pvr_dev),
+			"MIPS status: exception=0x%08x wrapper=0x%08x unmapped=0x%016llx\n",
+			pvr_cr_read32(pvr_dev, ROGUE_CR_MIPS_EXCEPTION_STATUS),
+			pvr_cr_read32(pvr_dev, ROGUE_CR_MIPS_WRAPPER_STATUS),
+			(unsigned long long)pvr_cr_read64(pvr_dev,
+							 ROGUE_CR_MIPS_ADDR_REMAP_UNMAPPED_STATUS));
+		drm_err(from_pvr_device(pvr_dev),
+			"BIF fault: bank0=%016llx/%016llx bank1=%016llx/%016llx read=%016llx mmu=%016llx\n",
+			(unsigned long long)pvr_cr_read64(pvr_dev, ROGUE_CR_BIF_FAULT_BANK0_MMU_STATUS),
+			(unsigned long long)pvr_cr_read64(pvr_dev, ROGUE_CR_BIF_FAULT_BANK0_REQ_STATUS),
+			(unsigned long long)pvr_cr_read64(pvr_dev, ROGUE_CR_BIF_FAULT_BANK1_MMU_STATUS),
+			(unsigned long long)pvr_cr_read64(pvr_dev, ROGUE_CR_BIF_FAULT_BANK1_REQ_STATUS),
+			(unsigned long long)pvr_cr_read64(pvr_dev, ROGUE_CR_BIF_FAULT_READ),
+			(unsigned long long)pvr_cr_read64(pvr_dev, ROGUE_CR_MMU_FAULT_STATUS));
+		drm_err(from_pvr_device(pvr_dev),
+			"MIPS boot DMA: code=%pad data=%pad exceptions=%pad\n",
+			&mips_data->boot_code_dma_addr,
+			&mips_data->boot_data_dma_addr,
+			&mips_data->exception_code_dma_addr);
+		drm_err(from_pvr_device(pvr_dev),
+			"MIPS remaps: R1=%016llx/%016llx R2=%016llx/%016llx R3=%016llx/%016llx\n",
+			(unsigned long long)pvr_cr_read64(pvr_dev, ROGUE_CR_MIPS_ADDR_REMAP1_CONFIG1),
+			(unsigned long long)pvr_cr_read64(pvr_dev, ROGUE_CR_MIPS_ADDR_REMAP1_CONFIG2),
+			(unsigned long long)pvr_cr_read64(pvr_dev, ROGUE_CR_MIPS_ADDR_REMAP2_CONFIG1),
+			(unsigned long long)pvr_cr_read64(pvr_dev, ROGUE_CR_MIPS_ADDR_REMAP2_CONFIG2),
+			(unsigned long long)pvr_cr_read64(pvr_dev, ROGUE_CR_MIPS_ADDR_REMAP3_CONFIG1),
+			(unsigned long long)pvr_cr_read64(pvr_dev, ROGUE_CR_MIPS_ADDR_REMAP3_CONFIG2));
+		drm_err(from_pvr_device(pvr_dev),
+			"MIPS remap5: %016llx/%016llx\n",
+			(unsigned long long)pvr_cr_read64(pvr_dev, ROGUE_CR_MIPS_ADDR_REMAP5_CONFIG1),
+			(unsigned long long)pvr_cr_read64(pvr_dev, ROGUE_CR_MIPS_ADDR_REMAP5_CONFIG2));
+	}
+
+	drm_err(from_pvr_device(pvr_dev),
+		"FW boot timeout: started=%u stage=%d soft_reset=0x%016llx event_status=0x%08x\n",
+		READ_ONCE(fw_dev->fwif_sysinit->firmware_started), stage,
+		(unsigned long long)pvr_cr_read64(pvr_dev, ROGUE_CR_SOFT_RESET),
+		pvr_cr_read32(pvr_dev, ROGUE_CR_EVENT_STATUS));
+
+	if (pvr_fw_needs_shared_mem_sync(pvr_dev))
+		pvr_fw_object_sync_for_device(fw_dev->mem.sysinit_obj);
+}
+
 /**
  * pvr_wait_for_fw_boot() - Wait for firmware to finish booting
  * @pvr_dev: Target PowerVR device.
@@ -870,11 +1025,25 @@ pvr_wait_for_fw_boot(struct pvr_device *pvr_dev)
 {
 	ktime_t deadline = ktime_add_us(ktime_get(), FW_BOOT_TIMEOUT_USEC);
 	struct pvr_fw_device *fw_dev = &pvr_dev->fw_dev;
+	bool needs_sync = pvr_fw_needs_shared_mem_sync(pvr_dev);
 
 	while (ktime_to_ns(ktime_sub(deadline, ktime_get())) > 0) {
-		if (READ_ONCE(fw_dev->fwif_sysinit->firmware_started))
+		if (needs_sync)
+			pvr_fw_object_sync_for_cpu(fw_dev->mem.sysinit_obj);
+
+		if (READ_ONCE(fw_dev->fwif_sysinit->firmware_started)) {
+			if (needs_sync)
+				pvr_fw_object_sync_for_device(fw_dev->mem.sysinit_obj);
 			return 0;
+		}
+
+		if (needs_sync) {
+			pvr_fw_object_sync_for_device(fw_dev->mem.sysinit_obj);
+			udelay(100);
+		}
 	}
+
+	pvr_fw_dump_boot_failure(pvr_dev);
 
 	return -ETIMEDOUT;
 }
@@ -993,6 +1162,9 @@ pvr_fw_init(struct pvr_device *pvr_dev)
 	err = pvr_fw_create_structures(pvr_dev);
 	if (err)
 		goto err_kccb_rtn_release;
+
+	if (pvr_fw_needs_shared_mem_sync(pvr_dev))
+		pvr_fw_sync_all_for_device(pvr_dev);
 
 	err = pvr_fw_start(pvr_dev);
 	if (err)
@@ -1346,6 +1518,8 @@ pvr_fw_object_create(struct pvr_device *pvr_dev, size_t size, u64 flags,
 		return PTR_ERR(cpu_ptr);
 
 	pvr_fw_object_vunmap(*fw_obj_out);
+	if (pvr_fw_needs_shared_mem_sync(pvr_dev))
+		pvr_fw_object_sync_for_device(*fw_obj_out);
 
 	return 0;
 }
@@ -1491,6 +1665,9 @@ pvr_fw_hard_reset(struct pvr_device *pvr_dev)
 		 __builtin_return_address(0));
 
 	/* Reset all FW objects */
+	if (pvr_fw_needs_shared_mem_sync(pvr_dev))
+		pvr_fw_sync_all_for_cpu(pvr_dev);
+
 	mutex_lock(&pvr_dev->fw_dev.fw_objs.lock);
 
 	list_for_each(pos, &pvr_dev->fw_dev.fw_objs.list) {
@@ -1514,6 +1691,9 @@ pvr_fw_hard_reset(struct pvr_device *pvr_dev)
 	err = pvr_fw_reinit_code_data(pvr_dev);
 	if (err)
 		return err;
+
+	if (pvr_fw_needs_shared_mem_sync(pvr_dev))
+		pvr_fw_sync_all_for_device(pvr_dev);
 
 	return 0;
 }
