@@ -46,6 +46,8 @@ void pvr_vm_unmap_all(struct pvr_vm_context *vm_ctx);
 
 dma_addr_t pvr_vm_get_page_table_root_addr(struct pvr_vm_context *vm_ctx);
 struct dma_resv *pvr_vm_get_dma_resv(struct pvr_vm_context *vm_ctx);
+void pvr_vm_sync_for_cpu(struct pvr_vm_context *vm_ctx);
+void pvr_vm_sync_for_device(struct pvr_vm_context *vm_ctx);
 
 int pvr_static_data_areas_get(const struct pvr_device *pvr_dev,
 			      struct drm_pvr_ioctl_dev_query_args *args);

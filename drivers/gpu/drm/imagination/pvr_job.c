@@ -4,6 +4,7 @@
 #include "pvr_context.h"
 #include "pvr_device.h"
 #include "pvr_drv.h"
+#include "pvr_fw.h"
 #include "pvr_gem.h"
 #include "pvr_hwrt.h"
 #include "pvr_job.h"
@@ -801,6 +802,10 @@ pvr_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
 	 * finished fences to the outside world.
 	 */
 	update_job_resvs_for_each(job_data, args->jobs.count);
+	if (pvr_fw_needs_shared_mem_sync(pvr_dev)) {
+		for (u32 i = 0; i < args->jobs.count; i++)
+			pvr_vm_sync_for_device(job_data[i].job->ctx->vm_ctx);
+	}
 	push_jobs(job_data, args->jobs.count);
 	pvr_sync_signal_array_push_fences(&signal_array);
 	err = 0;

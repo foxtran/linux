@@ -836,7 +836,11 @@ static void pvr_queue_start(struct pvr_queue *queue)
 	/* Make sure we CPU-signal the UFO object, so other queues don't get
 	 * blocked waiting on it.
 	 */
+	if (pvr_fw_needs_shared_mem_sync(queue->ctx->pvr_dev))
+		pvr_fw_object_sync_for_cpu(queue->timeline_ufo.fw_obj);
 	*queue->timeline_ufo.value = atomic_read(&queue->job_fence_ctx.seqno);
+	if (pvr_fw_needs_shared_mem_sync(queue->ctx->pvr_dev))
+		pvr_fw_object_sync_for_device(queue->timeline_ufo.fw_obj);
 
 	list_for_each_entry(job, &queue->scheduler.pending_list, base.list) {
 		if (dma_fence_is_signaled(job->done_fence)) {
@@ -979,10 +983,36 @@ static void
 pvr_queue_signal_done_fences(struct pvr_queue *queue)
 {
 	struct pvr_job *job, *tmp_job;
+	bool needs_sync = pvr_fw_needs_shared_mem_sync(queue->ctx->pvr_dev);
+	bool sync_vm = false;
 	u32 cur_seqno;
 
+	if (needs_sync) {
+		pvr_fw_object_sync_for_cpu(queue->timeline_ufo.fw_obj);
+		cur_seqno = *queue->timeline_ufo.value;
+		pvr_fw_object_sync_for_device(queue->timeline_ufo.fw_obj);
+	} else {
+		cur_seqno = *queue->timeline_ufo.value;
+	}
+
+	if (needs_sync) {
+		spin_lock(&queue->scheduler.job_list_lock);
+		list_for_each_entry(job, &queue->scheduler.pending_list, base.list) {
+			if ((int)(cur_seqno - lower_32_bits(job->done_fence->seqno)) < 0)
+				break;
+
+			if (!dma_fence_is_signaled(job->done_fence)) {
+				sync_vm = true;
+				break;
+			}
+		}
+		spin_unlock(&queue->scheduler.job_list_lock);
+
+		if (sync_vm)
+			pvr_vm_sync_for_cpu(queue->ctx->vm_ctx);
+	}
+
 	spin_lock(&queue->scheduler.job_list_lock);
-	cur_seqno = *queue->timeline_ufo.value;
 	list_for_each_entry_safe(job, tmp_job, &queue->scheduler.pending_list, base.list) {
 		if ((int)(cur_seqno - lower_32_bits(job->done_fence->seqno)) < 0)
 			break;
@@ -1383,6 +1413,8 @@ struct pvr_queue *pvr_queue_create(struct pvr_context *ctx,
 	}
 
 	queue->timeline_ufo.value = cpu_map;
+	if (pvr_fw_needs_shared_mem_sync(pvr_dev))
+		pvr_fw_object_sync_for_device(queue->timeline_ufo.fw_obj);
 
 	err = drm_sched_init(&queue->scheduler, &sched_args);
 	if (err)

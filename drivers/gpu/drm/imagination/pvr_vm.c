@@ -119,6 +119,32 @@ struct dma_resv *pvr_vm_get_dma_resv(struct pvr_vm_context *vm_ctx)
 	return vm_ctx->dummy_gem.resv;
 }
 
+void
+pvr_vm_sync_for_cpu(struct pvr_vm_context *vm_ctx)
+{
+	struct drm_gpuva *va;
+
+	mutex_lock(&vm_ctx->lock);
+	drm_gpuvm_for_each_va(va, &vm_ctx->gpuvm_mgr) {
+		if (va->gem.obj)
+			pvr_gem_object_sync_for_cpu(gem_to_pvr_gem(va->gem.obj));
+	}
+	mutex_unlock(&vm_ctx->lock);
+}
+
+void
+pvr_vm_sync_for_device(struct pvr_vm_context *vm_ctx)
+{
+	struct drm_gpuva *va;
+
+	mutex_lock(&vm_ctx->lock);
+	drm_gpuvm_for_each_va(va, &vm_ctx->gpuvm_mgr) {
+		if (va->gem.obj)
+			pvr_gem_object_sync_for_device(gem_to_pvr_gem(va->gem.obj));
+	}
+	mutex_unlock(&vm_ctx->lock);
+}
+
 /**
  * DOC: Memory mappings
  */
